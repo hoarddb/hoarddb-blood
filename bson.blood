@@ -1,0 +1,446 @@
+namespace hoardblood
+
+// Minimal BSON codec for the wire subset this driver sends and reads:
+// string, int32, int64, double, bool, binary, embedded document and array.
+// Decoding is by field-name scan over a document's bytes; unknown fields are
+// skipped by type, so an answer may carry fields this driver does not know.
+
+pub struct BsonDoc {
+    priv body: std.bytes.Bytes,
+}
+
+pub fn BsonDoc.new() -> BsonDoc {
+    BsonDoc { body: std.bytes.Bytes.new() }
+}
+
+priv fn put_name(mut doc: BsonDoc, name: str) {
+    doc.body.push_bytes(std.bytes.of_str(name).view_of())
+    doc.body.push_byte(0u8)
+}
+
+priv fn put_string_value(mut out: std.bytes.Bytes, value: str) {
+    let raw: Vec<u8> = std.bytes.of_str(value)
+    out.push_u32_le((raw.len() + 1).to_u32())
+    out.push_bytes(raw.view_of())
+    out.push_byte(0u8)
+}
+
+pub fn BsonDoc.field_string(mut doc: BsonDoc, name: str, value: str) {
+    doc.body.push_byte(0x02u8)
+    put_name(mut doc, name)
+    put_string_value(mut doc.body, value)
+}
+
+pub fn BsonDoc.field_i32(mut doc: BsonDoc, name: str, value: i32) {
+    doc.body.push_byte(0x10u8)
+    put_name(mut doc, name)
+    doc.body.push_u32_le(value.to_u32())
+}
+
+pub fn BsonDoc.field_i64(mut doc: BsonDoc, name: str, value: i64) {
+    doc.body.push_byte(0x12u8)
+    put_name(mut doc, name)
+    doc.body.push_u64_le(value.to_u64())
+}
+
+priv fn BsonDoc.field_bool(mut doc: BsonDoc, name: str, value: bool) {
+    doc.body.push_byte(0x08u8)
+    put_name(mut doc, name)
+    doc.body.push_byte(if value { 1u8 } else { 0u8 })
+}
+
+pub fn BsonDoc.field_f64(mut doc: BsonDoc, name: str, value: f64) {
+    doc.body.push_byte(0x01u8)
+    put_name(mut doc, name)
+    doc.body.push_u64_le(value.to_bits())
+}
+
+pub fn BsonDoc.field_binary(mut doc: BsonDoc, name: str, subtype: u8, value: [u8]) {
+    doc.body.push_byte(0x05u8)
+    put_name(mut doc, name)
+    doc.body.push_u32_le(value.len().to_u32())
+    doc.body.push_byte(subtype)
+    doc.body.push_bytes(value)
+}
+
+pub fn BsonDoc.field_doc(mut doc: BsonDoc, name: str, value: [u8]) {
+    doc.body.push_byte(0x03u8)
+    put_name(mut doc, name)
+    doc.body.push_bytes(value)
+}
+
+pub fn BsonDoc.field_doc_array(mut doc: BsonDoc, name: str, items: Vec<Vec<u8>>) {
+    doc.body.push_byte(0x04u8)
+    put_name(mut doc, name)
+    let inner: BsonDoc = BsonDoc.new()
+    let arr: BsonDoc = inner
+    for i in 0..items.len() {
+        arr.field_doc("${i}", items[i].view_of())
+    }
+    doc.body.push_bytes(arr.finish().view_of())
+}
+
+pub fn BsonDoc.field_string_array(mut doc: BsonDoc, name: str, items: Vec<str>) {
+    doc.body.push_byte(0x04u8)
+    put_name(mut doc, name)
+    let arr: BsonDoc = BsonDoc.new()
+    for i in 0..items.len() {
+        arr.field_string("${i}", items[i].clone())
+    }
+    doc.body.push_bytes(arr.finish().view_of())
+}
+
+pub fn BsonDoc.finish(move doc: BsonDoc) -> Vec<u8> {
+    let total: u64 = doc.body.len() + 5
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u32_le(total.to_u32())
+    out.push_bytes(doc.body.view_of())
+    out.push_byte(0u8)
+    out.into_vec()
+}
+
+// Typed scalar value for a keyed field: one BSON type byte, then the value bytes.
+pub fn bson_value_string(value: str) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x02u8)
+    put_string_value(mut out, value)
+    out.into_vec()
+}
+
+pub fn bson_value_i64(value: i64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x12u8)
+    out.push_u64_le(value.to_u64())
+    out.into_vec()
+}
+
+pub fn bson_value_i32(value: i32) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x10u8)
+    out.push_u32_le(value.to_u32())
+    out.into_vec()
+}
+
+pub fn bson_value_f64(value: f64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x01u8)
+    out.push_u64_le(value.to_bits())
+    out.into_vec()
+}
+
+pub fn bson_value_bool(value: bool) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(0x08u8)
+    out.push_byte(if value { 1u8 } else { 0u8 })
+    out.into_vec()
+}
+
+// ---- decoding ----
+
+priv fn doc_total(bytes: [u8]) -> u64 {
+    if bytes.len() < 5 {
+        return 0
+    }
+    let n: i64 = std.bytes.load_i32_le(bytes, 0).to_i64()
+    if n < 5 || n.to_u64() > bytes.len() {
+        return 0
+    }
+    n.to_u64()
+}
+
+priv fn skip_value(bytes: [u8], typ: u8, at: u64) -> u64 {
+    let limit: u64 = bytes.len()
+    match typ {
+        0x01 => at + 8,
+        0x02 => {
+            if at + 4 > limit {
+                return limit + 1
+            }
+            let n: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+            if n < 1 {
+                return limit + 1
+            }
+            at + 4 + n.to_u64()
+        }
+        0x03 | 0x04 => {
+            if at + 4 > limit {
+                return limit + 1
+            }
+            let n: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+            if n < 5 {
+                return limit + 1
+            }
+            at + n.to_u64()
+        }
+        0x05 => {
+            if at + 5 > limit {
+                return limit + 1
+            }
+            let n: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+            if n < 0 {
+                return limit + 1
+            }
+            at + 5 + n.to_u64()
+        }
+        0x07 => at + 12,
+        0x08 => at + 1,
+        0x09 => at + 8,
+        0x0a => at,
+        0x10 => at + 4,
+        0x12 => at + 8,
+        _ => limit + 1,
+    }
+}
+
+// Finds `name` in a BSON document; returns (type byte, offset of the value).
+pub fn bson_find(bytes: [u8], name: str) -> Option<(u8, u64)> {
+    let total: u64 = doc_total(bytes)
+    if total == 0 {
+        return .None
+    }
+    let name_bytes: Vec<u8> = std.bytes.of_str(name)
+    let pos: u64 = 4
+    while pos + 1 < total {
+        let typ: u8 = bytes[pos]
+        if typ == 0u8 {
+            break
+        }
+        let name_at: u64 = pos + 1
+        let end: u64 = name_at
+        while end < total && bytes[end] != 0u8 {
+            end += 1
+        }
+        if end >= total {
+            return .None
+        }
+        let value_at: u64 = end + 1
+        let field_name: [u8] = bytes[name_at..end]
+        if field_name.len() == name_bytes.len() && std.bytes.eq(field_name, name_bytes.view_of()) {
+            return .Some((typ, value_at))
+        }
+        pos = skip_value(bytes, typ, value_at)
+        if pos > total {
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn bson_get_string(bytes: [u8], name: str) -> Option<str> {
+    let .Some((typ, at)) = bson_find(bytes, name) else { return .None }
+    if typ != 0x02 || at + 4 > bytes.len() {
+        return .None
+    }
+    let n: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+    if n < 1 || at + 4 + n.to_u64() > bytes.len() {
+        return .None
+    }
+    let raw: [u8] = bytes[at + 4..at + 4 + n.to_u64() - 1]
+    let text: str = try { std.text.from_utf8(std.slice.to_vec(raw))? } catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+pub fn bson_get_i64(bytes: [u8], name: str) -> Option<i64> {
+    let .Some((typ, at)) = bson_find(bytes, name) else { return .None }
+    match typ {
+        0x10 => {
+            if at + 4 > bytes.len() { return .None }
+            .Some(std.bytes.load_i32_le(bytes, at).to_i64())
+        }
+        0x12 => {
+            if at + 8 > bytes.len() { return .None }
+            .Some(std.bytes.load_i64_le(bytes, at))
+        }
+        0x01 => {
+            if at + 8 > bytes.len() { return .None }
+            .Some(std.f64.from_bits(std.bytes.load_u64_le(bytes, at)).to_i64())
+        }
+        _ => .None,
+    }
+}
+
+pub fn bson_get_bool(bytes: [u8], name: str) -> Option<bool> {
+    let .Some((typ, at)) = bson_find(bytes, name) else { return .None }
+    if typ != 0x08 || at + 1 > bytes.len() {
+        return .None
+    }
+    .Some(bytes[at] != 0u8)
+}
+
+pub fn bson_get_f64(bytes: [u8], name: str) -> Option<f64> {
+    let .Some((typ, at)) = bson_find(bytes, name) else { return .None }
+    if at + 8 > bytes.len() {
+        return .None
+    }
+    match typ {
+        0x01 => .Some(std.f64.from_bits(std.bytes.load_u64_le(bytes, at))),
+        0x10 => .Some(std.bytes.load_i32_le(bytes, at).to_f64()),
+        0x12 => .Some(std.bytes.load_i64_le(bytes, at).to_f64()),
+        _ => .None,
+    }
+}
+
+// Raw bytes of a binary field (subtype byte skipped).
+pub fn bson_get_binary(bytes: [u8], name: str) -> Option<Vec<u8>> {
+    let .Some((typ, at)) = bson_find(bytes, name) else { return .None }
+    if typ != 0x05 || at + 5 > bytes.len() {
+        return .None
+    }
+    let n: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+    if n < 0 || at + 5 + n.to_u64() > bytes.len() {
+        return .None
+    }
+    .Some(std.slice.to_vec(bytes[at + 5..at + 5 + n.to_u64()]))
+}
+
+// Raw bytes of an embedded document or array field.
+pub fn bson_get_doc(bytes: [u8], name: str) -> Option<Vec<u8>> {
+    let .Some((typ, at)) = bson_find(bytes, name) else { return .None }
+    if (typ != 0x03 && typ != 0x04) || at + 4 > bytes.len() {
+        return .None
+    }
+    let n: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+    if n < 5 || at + n.to_u64() > bytes.len() {
+        return .None
+    }
+    .Some(std.slice.to_vec(bytes[at..at + n.to_u64()]))
+}
+
+// Elements of an array-of-binary field (the keyed reply's `elements`).
+pub fn bson_get_binary_array(bytes: [u8], name: str) -> Vec<Vec<u8>> {
+    let empty: Vec<Vec<u8>> = []
+    let .Some(arr) = bson_get_doc(bytes, name) else { return empty }
+    if doc_total(arr.view_of()) == 0 {
+        return empty
+    }
+    let pos: u64 = 4
+    let total: u64 = doc_total(arr.view_of())
+    while pos + 1 < total {
+        let typ: u8 = arr[pos]
+        if typ == 0u8 {
+            break
+        }
+        let end: u64 = pos + 1
+        while end < total && arr[end] != 0u8 {
+            end += 1
+        }
+        if end >= total {
+            break
+        }
+        let at: u64 = end + 1
+        if typ == 0x05 && at + 5 <= arr.len() {
+            let n: i64 = std.bytes.load_i32_le(arr.view_of(), at).to_i64()
+            if n >= 0 && at + 5 + n.to_u64() <= arr.len() {
+                empty.push(std.slice.to_vec(arr.view_of()[at + 5..at + 5 + n.to_u64()]))
+            }
+        }
+        pos = skip_value(arr.view_of(), typ, at)
+        if pos > total {
+            break
+        }
+    }
+    empty
+}
+
+// Elements of an array-of-documents field, as raw document bytes each.
+pub fn bson_array_docs(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let total: u64 = doc_total(bytes)
+    if total == 0 {
+        return out
+    }
+    let pos: u64 = 4
+    while pos + 1 < total {
+        let typ: u8 = bytes[pos]
+        if typ == 0u8 {
+            break
+        }
+        let end: u64 = pos + 1
+        while end < total && bytes[end] != 0u8 {
+            end += 1
+        }
+        if end >= total {
+            break
+        }
+        let at: u64 = end + 1
+        if typ == 0x03 && at + 4 <= bytes.len() {
+            let n: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+            if n >= 5 && at + n.to_u64() <= bytes.len() {
+                out.push(std.slice.to_vec(bytes[at..at + n.to_u64()]))
+            }
+        }
+        pos = skip_value(bytes, typ, at)
+        if pos > total {
+            break
+        }
+    }
+    out
+}
+
+// One-line rendering of a document's scalar fields, for the smoke program.
+pub fn bson_doc_text(bytes: [u8]) -> str {
+    let total: u64 = doc_total(bytes)
+    if total == 0 {
+        return "<bad document>"
+    }
+    let out: str = "{"
+    let pos: u64 = 4
+    let sep: str = ""
+    while pos + 1 < total {
+        let typ: u8 = bytes[pos]
+        if typ == 0u8 {
+            break
+        }
+        let name_at: u64 = pos + 1
+        let end: u64 = name_at
+        while end < total && bytes[end] != 0u8 {
+            end += 1
+        }
+        if end >= total {
+            break
+        }
+        let at: u64 = end + 1
+        let fname: str = std.text.from_utf8(std.slice.to_vec(bytes[name_at..end])) ?? "?"
+        let rendered: str = match typ {
+            0x02 => {
+                let slen: i64 = std.bytes.load_i32_le(bytes, at).to_i64()
+                let sval: str = if slen >= 1 && at + 4 + slen.to_u64() <= bytes.len() {
+                    std.text.from_utf8(std.slice.to_vec(bytes[at + 4..at + 4 + slen.to_u64() - 1])) ?? "?"
+                } else {
+                    "?"
+                }
+                "\"${sval}\""
+            }
+            0x10 => "${std.bytes.load_i32_le(bytes, at)}",
+            0x12 => "${std.bytes.load_i64_le(bytes, at)}",
+            0x01 => "${std.f64.from_bits(std.bytes.load_u64_le(bytes, at))}",
+            0x08 => if bytes[at] != 0u8 { "true" } else { "false" },
+            _ => "<binary or nested>",
+        }
+        out.push(sep)
+        out.push(fname)
+        out.push(": ")
+        out.push(rendered)
+        sep = ", "
+        pos = skip_value(bytes, typ, at)
+        if pos > total {
+            break
+        }
+    }
+    out.push("}")
+    out
+}
+
+test "bson round trip" {
+    let doc: BsonDoc = BsonDoc.new()
+    doc.field_string("name", "ada")
+    doc.field_i64("age", 36)
+    doc.field_i32("level", 3)
+    doc.field_bool("admin", true)
+    let bytes: Vec<u8> = doc.finish()
+    assert bson_get_string(bytes.view_of(), "name") == .Some("ada")
+    assert bson_get_i64(bytes.view_of(), "age") == .Some(36)
+    assert bson_get_i64(bytes.view_of(), "level") == .Some(3)
+    assert bson_get_bool(bytes.view_of(), "admin") == .Some(true)
+    assert bson_doc_text(bytes.view_of()) == "{name: \"ada\", age: 36, level: 3, admin: true}"
+}

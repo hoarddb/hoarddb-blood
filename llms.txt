@@ -1,0 +1,47 @@
+hoarddb-blood - hoardDB driver in Blood (early beta prototype, -CURRENT line)
+WARNING: Blood TLS/crypto (`pkg/tls`, `std.crypto`) are early pre-alpha and unaudited upstream. Do not use in production.
+Licence: Apache-2.0 (LICENSE). No hoardDB server (BSL) code imported; package.lock deps: Blood `tls`, `tls.io` only.
+Manifest: package.blood (name hoardblood, entry hoardblood.main). Lock: package.lock pins Blood refs/tags/v0.0.25.
+Files: main.blood (smoke program) | client.blood (TLS dial, frame codec, scram-argon2id login, RING_ADMIN, RING_KEYED insert/upsert/get) | bson.blood (minimal BSON) | scripts/smoke.sh
+
+INSTALL (pinned):
+  curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh
+  export PATH="$HOME/.blood/bin:$PATH"
+  blood --version    # blood 0.0.25
+PREREQ: Clang 16+ and lld for native builds (`sudo apt install clang lld` on Linux); `blood test --engine vm` works without Clang.
+BUILD/TEST:
+  blood check
+  blood test         # 4 tests: BSON round-trip, string-id encoding, 2 frame vectors byte-exact vs v1.json group "frame"
+  blood build -o hoardblood .
+SMOKE (needs a hoardDB server binary, ring mode; script makes fresh data dir + generated CA/localhost-SAN cert, starts server on <host>:7433 loopback, builds, runs, kills server):
+  HOARDDB_SERVER_BIN=/path/to/hoarddb-server bash scripts/smoke.sh
+  # optional: SMOKE_DB=<name> (default bloodsmoke), BLOOD_BIN=<path>
+SMOKE BINARY ARGS: <host-ip> <port=7433> <user=admin> <tls-name=localhost> <ca.pem> <database> <bucket>; env HOARDBLOOD_PASSWORD required.
+EXPECTED SMOKE OUTPUT (last lines): `found: true` / `document: {_id_: "ada", Name: "Ada", Age: 36}` / `SMOKE OK`, exit 0. bucket_id/position/state_seq vary.
+
+API (namespace hoardblood; failures are `hoardblood.Error` = IoError|TlsError|AuthError|ProtocolError|ServerError (str)):
+  Client.connect(host: str, port: u16, server_name: str, ca_pem: Vec<u8>) -> Client   needs {std.sys.Net, std.sys.Clock, std.sys.Random}; host is IP literal or "localhost"; TLS 1.3, ALPN hoarddb/1 only
+  Client.login(mut c, user, password) -> str (server_version)                       scram-argon2id; verifies server_final; same request id on AUTH + AUTH_PROOF
+  Client.ping(mut c) -> ()                                                           after login only
+  Client.create_database(mut c, name, rf: i32) -> Vec<u8>                            RING_ADMIN, reply doc bytes
+  Client.create_bucket(mut c, database, name, fields: Vec<FieldSpec>) -> Vec<u8>    FieldSpec{name, typ}; typ examples: string, int, hashStore
+  Client.describe_bucket(mut c, database, name) -> Vec<u8>
+  bucket_head(reply) -> BucketHead{bucket_id: u64, decl_version: i64, schema_version_seen: i64}
+  bucket_field_id(reply, field_name) -> Option<i64>
+  Client.insert(mut c, head, id: str, fields: Vec<ScalarField>) -> Vec<u8>          RING_KEYED class 0x01
+  Client.upsert(mut c, head, id, fields) -> Vec<u8>                                  class 0x03
+  Client.get(mut c, head, id) -> Vec<u8>                                             class 0x81; read found + elements[0] (binary BSON doc)
+  Client.close(move c)                                                               abortive close
+  ScalarField{field_id: u16, value: Vec<u8>}                                         value via bson_value_string/i32/i64/f64/bool
+  bson_get_string/i64/bool/f64/binary/doc/binary_array(bytes, name) -> Option<_>     unknown fields skipped; i64 accepts int32/int64/double
+  bson_doc_text(bytes) -> str                                                        one-line scalar rendering (smoke output only)
+
+WIRE (shared contract; section numbers only): frame = Ver(1) | Length(4 LE, counts opcode+id+payload) | Op(1) | RequestID(16) | Payload(BSON) - handbook wire.md s1-s2; opcodes s4 (AUTH 01, AUTH_OK 02, AUTH_FAIL 03, AUTH_CHALLENGE 05, AUTH_PROOF 06, PING A0, PONG A1, ERROR A2, RING_KEYED DC, RING_ADMIN DD, RING_REPLY DF); prologue+header+keyed forms s10.2-s10.4; string id encoding: tag 0x50, bytes (0x00 -> 00 FF), terminator 00 00; keyed header: bucket_id u64 BE, decl_version i64 BE, schema_version_seen i64 BE, prevEnd 16 zero bytes; prologue epoch/state_seq 0 = route-for-me.
+VECTORS: clients/testdata/driver-vectors/v1.json (frame group pinned byte-exact in tests; auth exchange is live-only by design) and scram-argon2id.json (Argon2id params come from the server challenge: i,k,l attributes).
+
+KNOWN LIMITS:
+  - No TLS skip-verify in Blood pkg/tls and SAN match is mandatory => stock hoardDB server cert (CN only, no SAN) fails with NameMismatch. Smoke script serves a generated localhost-SAN cert pinned to a generated CA.
+  - One request in flight; no pool/pipelining/routing/retry; request ids are a counter; IO polls on 1ms sleeps; no DNS (IP literal only).
+  - No update/delete/store verbs/list/count/batch/topology; BSON subset only (no datetime/ObjectId/decimal).
+TROUBLESHOOTING KEYS: "HOARDBLOOD_PASSWORD is not set" | "cannot read CA PEM at" | "host must be an IP literal" | "NameMismatch" (see above) | "login refused (reason 1)" wrong credentials | "already exists" reused database name | "could not start clang" install clang+lld or use --engine vm | "timed out reading a frame" server not on <host>:7433.
+HARD RULES: Apache-2.0 only, never BSL headers/imports of hoardDB server packages; TLS-unaudited warning stays; -CURRENT line: no compat promises, no tags/releases from this repo work; keep secrets out (password only via env/args, never logged).

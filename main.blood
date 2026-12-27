@@ -1,0 +1,95 @@
+namespace hoardblood
+
+// Smoke program: dial, log in, ping, create a database and a hash-store
+// bucket, insert one document, read it back.
+//
+// Arguments (all optional):
+//   [0] host IP literal (default 127.0.0.1)
+//   [1] port (default 7433)
+//   [2] user (default admin)
+//   [3] TLS server name (default localhost)
+//   [4] CA PEM path for the server certificate (default ca.pem)
+//   [5] database name (default bloodsmoke)
+//   [6] bucket name (default User)
+// Environment: HOARDBLOOD_PASSWORD (required).
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    let _written: () = std.sys.Stdio.write_out(text) ?? ()
+}
+
+priv fn arg_or(args: Vec<str>, i: u64, fallback: str) -> str {
+    if i < args.len() {
+        args[i].clone()
+    } else {
+        fallback.clone()
+    }
+}
+
+priv fn fail_line(message: str) -> u8 needs { std.sys.Stdio } {
+    say("FAIL ${message}\n")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let args: Vec<str> = std.os.args()
+    let host: str = arg_or(args.clone(), 0, "127.0.0.1")
+    let port_text: str = arg_or(args.clone(), 1, "7433")
+    let port: u16 = (std.num.parse_u64(port_text) ?? 7433).to_u16()
+    let user: str = arg_or(args.clone(), 2, "admin")
+    let server_name: str = arg_or(args.clone(), 3, "localhost")
+    let ca_path: str = arg_or(args.clone(), 4, "ca.pem")
+    let database: str = arg_or(args.clone(), 5, "bloodsmoke")
+    let bucket: str = arg_or(args.clone(), 6, "User")
+    let password: str = match std.sys.Env.var("HOARDBLOOD_PASSWORD") {
+        .Some(p) => p,
+        .None => return fail_line("HOARDBLOOD_PASSWORD is not set"),
+    }
+    let ca_pem: Vec<u8> = try { std.sys.Fs.read(ca_path.clone())? } catch { std.sys.IoError { .. } => return fail_line("cannot read CA PEM at ${ca_path}") }
+    let client: Client = try { Client.connect(host.clone(), port, server_name.clone(), ca_pem)? } catch { e => return fail_line(std.text.show(e)) }
+    defer client.close()
+    let server_version: str = try { client.login(user.clone(), password)? } catch { e => return fail_line(std.text.show(e)) }
+    say("logged in as ${user} (server version ${server_version})\n")
+    try { client.ping()? } catch { e => return fail_line(std.text.show(e)) }
+    say("pong\n")
+    let create_db: Vec<u8> = try { client.create_database(database.clone(), 1)? } catch { e => return fail_line(std.text.show(e)) }
+    say("create_database: ${bson_doc_text(create_db.view_of())}\n")
+    let fields: Vec<FieldSpec> = [
+        FieldSpec { name: "Name", typ: "string" },
+        FieldSpec { name: "Age", typ: "int" },
+        FieldSpec { name: "Tags", typ: "hashStore" },
+    ]
+    let create_bucket: Vec<u8> = try { client.create_bucket(database.clone(), bucket.clone(), fields)? } catch { e => return fail_line(std.text.show(e)) }
+    say("create_bucket: ${bson_doc_text(create_bucket.view_of())}\n")
+    let described: Vec<u8> = try { client.describe_bucket(database.clone(), bucket.clone())? } catch { e => return fail_line(std.text.show(e)) }
+    say("describe_bucket: ${bson_doc_text(described.view_of())}\n")
+    let head: BucketHead = try { bucket_head(described.view_of())? } catch { e => return fail_line(std.text.show(e)) }
+    let name_id: u16 = (bucket_field_id(described.view_of(), "Name") ?? 0).to_u16()
+    let age_id: u16 = (bucket_field_id(described.view_of(), "Age") ?? 0).to_u64().to_u16()
+    if name_id == 0 || age_id == 0 {
+        return fail_line("describe_bucket has no Name/Age field id")
+    }
+    let insert_fields: Vec<ScalarField> = [
+        ScalarField { field_id: name_id, value: bson_value_string("Ada") },
+        ScalarField { field_id: age_id, value: bson_value_i64(36) },
+    ]
+    let inserted: Vec<u8> = try { client.insert(head, "ada", insert_fields)? } catch { e => return fail_line(std.text.show(e)) }
+    say("insert: ${bson_doc_text(inserted.view_of())}\n")
+    let got: Vec<u8> = try { client.get(head, "ada")? } catch { e => return fail_line(std.text.show(e)) }
+    let found: bool = bson_get_bool(got.view_of(), "found") ?? false
+    say("found: ${found}\n")
+    if !found {
+        return fail_line("document ada not found")
+    }
+    let elements: Vec<Vec<u8>> = bson_get_binary_array(got.view_of(), "elements")
+    if elements.is_empty() {
+        return fail_line("get reply has no elements")
+    }
+    let text: str = bson_doc_text(elements[0].view_of())
+    say("document: ${text}\n")
+    if text.contains("Ada") && text.contains("36") {
+        say("SMOKE OK\n")
+        0
+    } else {
+        fail_line("document text does not contain Ada and 36")
+    }
+}

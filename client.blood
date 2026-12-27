@@ -1,0 +1,680 @@
+/// Minimal hoardDB ring driver for Blood: TLS 1.3 dial, frame codec,
+/// scram-argon2id login, RING_ADMIN and the insert/upsert/get keyed forms.
+///
+/// EARLY PRE-ALPHA. Blood's TLS and cryptography are unaudited upstream; do not
+/// use this in production. One request is in flight per connection.
+namespace hoardblood
+
+@derive(std.Eq, std.Show)
+pub enum Error {
+    IoError(str),
+    TlsError(str),
+    AuthError(str),
+    ProtocolError(str),
+    ServerError(str),
+}
+
+priv struct TlsTransport {
+    priv stream: tls.io.Stream,
+}
+
+pub linear struct Client {
+    priv transport: TlsTransport,
+    priv rx: Vec<u8>,
+    priv next_id: u64,
+    priv server_version: str,
+}
+
+pub struct FieldSpec {
+    pub name: str,
+    pub typ: str,
+}
+
+pub struct BucketHead {
+    pub bucket_id: u64,
+    pub decl_version: i64,
+    pub schema_version_seen: i64,
+}
+
+priv const OP_AUTH: u8 = 0x01
+priv const OP_AUTH_OK: u8 = 0x02
+priv const OP_AUTH_FAIL: u8 = 0x03
+priv const OP_AUTH_CHALLENGE: u8 = 0x05
+priv const OP_AUTH_PROOF: u8 = 0x06
+priv const OP_PING: u8 = 0xa0
+priv const OP_PONG: u8 = 0xa1
+priv const OP_ERROR: u8 = 0xa2
+priv const OP_RING_KEYED: u8 = 0xdc
+priv const OP_RING_ADMIN: u8 = 0xdd
+priv const OP_RING_REPLY: u8 = 0xdf
+
+priv const CLASS_INSERT: u8 = 0x01
+priv const CLASS_UPSERT: u8 = 0x03
+priv const CLASS_GET: u8 = 0x81
+
+priv const MAX_FRAME: u64 = 33_554_432
+priv const IO_ROUNDS: u64 = 30_000
+
+priv fn code_name(code: i64) -> str {
+    match code {
+        1 => "NOT_FOUND",
+        3 => "PERMISSION_DENIED",
+        4 => "INVALID_ARGUMENT",
+        6 => "UNAVAILABLE",
+        10 => "UNSUPPORTED_VERSION",
+        12 => "NOT_AUTHENTICATED",
+        13 => "OVERLOADED",
+        14 => "RESULT_TOO_LARGE",
+        16 => "FIELD_TYPE",
+        17 => "BUCKET_EXISTS",
+        18 => "DOCUMENT_EXISTS",
+        19 => "NOT_OWNER",
+        20 => "STALE_EPOCH",
+        _ => "code ${code}",
+    }
+}
+
+priv fn sleep_ms() needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(1))
+}
+
+// ---- byte helpers ----
+
+priv fn append_u64_be(mut out: Vec<u8>, v: u64) {
+    for shift in [56u64, 48u64, 40u64, 32u64, 24u64, 16u64, 8u64, 0u64] {
+        out.push(((v >> shift) & 0xff).to_u8())
+    }
+}
+
+priv fn append_u32_be(mut out: Vec<u8>, v: u32) {
+    for shift in [24u64, 16u64, 8u64, 0u64] {
+        out.push(((v.to_u64() >> shift) & 0xff).to_u8())
+    }
+}
+
+priv fn append_u16_be(mut out: Vec<u8>, v: u16) {
+    out.push(((v.to_u64() >> 8) & 0xff).to_u8())
+    out.push((v.to_u64() & 0xff).to_u8())
+}
+
+priv fn load_u32_le(bytes: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(bytes, at).to_u64()
+}
+
+priv fn load_u64_be(bytes: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 {
+        v = (v << 8) + bytes[at + i].to_u64()
+    }
+    v
+}
+
+priv const B64_ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+priv fn b64_encode(bytes: [u8]) -> str {
+    let alpha: Vec<u8> = std.bytes.of_str(B64_ALPHABET)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 3 <= bytes.len() {
+        let n: u64 = (bytes[i].to_u64() << 16) + (bytes[i + 1].to_u64() << 8) + bytes[i + 2].to_u64()
+        out.push(alpha[(n >> 18) & 63])
+        out.push(alpha[(n >> 12) & 63])
+        out.push(alpha[(n >> 6) & 63])
+        out.push(alpha[n & 63])
+        i += 3
+    }
+    let left: u64 = bytes.len() - i
+    if left == 1 {
+        let n: u64 = bytes[i].to_u64() << 16
+        out.push(alpha[(n >> 18) & 63])
+        out.push(alpha[(n >> 12) & 63])
+        out.push(0x3d)
+        out.push(0x3d)
+    } else if left == 2 {
+        let n: u64 = (bytes[i].to_u64() << 16) + (bytes[i + 1].to_u64() << 8)
+        out.push(alpha[(n >> 18) & 63])
+        out.push(alpha[(n >> 12) & 63])
+        out.push(alpha[(n >> 6) & 63])
+        out.push(0x3d)
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn b64_decode(text: str) -> Option<Vec<u8>> {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    try { .Some(std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn parse_u64_dec(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn escape_user(user: str) -> str {
+    user.replace("=", "=3D").replace(",", "=2C")
+}
+
+priv fn after_eq(s: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    let at: u64 = std.bytes.find_byte(raw.view_of(), 0, raw.len(), 0x3d)
+    if at >= raw.len() {
+        return ""
+    }
+    std.text.from_utf8(std.slice.to_vec(raw.view_of()[at + 1..raw.len()])) ?? ""
+}
+
+// ---- transport ----
+
+pub fn Client.server_version(c: Client) -> str {
+    c.server_version.clone()
+}
+
+priv fn tls_write_all(mut t: TlsTransport, bytes: [u8]) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let off_cell: Vec<u64> = [0u64]
+    let _ = off_cell
+    let off: u64 = 0
+    let total: u64 = bytes.len()
+    for _round in 0..IO_ROUNDS {
+        if off >= total {
+            match t.stream.flush() {
+                tls.io.Flush.Done => return,
+                tls.io.Flush.Pending => (),
+                tls.io.Flush.Failed { error } => fail Error.TlsError(std.text.show(error)),
+            }
+            if !t.stream.wants_write() {
+                return
+            }
+            sleep_ms()
+            continue
+        }
+        let cur = move t.stream
+        let (next, flow) = cur.write(bytes[off..total])
+        t.stream = next
+        match flow {
+            tls.io.Flow.Moved { n } => {
+                if n == 0 {
+                    fail Error.IoError("TLS write made no progress")
+                }
+                off += n
+            }
+            tls.io.Flow.Blocked => sleep_ms(),
+            tls.io.Flow.Ended => fail Error.IoError("TLS stream ended during write"),
+            tls.io.Flow.Failed { error } => fail Error.TlsError(std.text.show(error)),
+        }
+    }
+    fail Error.IoError("timed out writing a frame")
+}
+
+priv fn write_all(mut c: Client, bytes: [u8]) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    tls_write_all(mut c.transport, bytes)?
+}
+
+priv fn tls_read_some(mut t: TlsTransport, mut plain: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let cur = move t.stream
+    let (next, flow) = cur.read(mut plain)
+    t.stream = next
+    match flow {
+        tls.io.Flow.Moved { n } => n,
+        tls.io.Flow.Blocked => {
+            sleep_ms()
+            0
+        }
+        tls.io.Flow.Ended => fail Error.IoError("server closed the connection"),
+        tls.io.Flow.Failed { error } => fail Error.TlsError(std.text.show(error)),
+    }
+}
+
+priv fn read_some(mut c: Client) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = tls_read_some(mut c.transport, mut plain)?
+    let view: [u8] = plain.view_of()
+    for i in 0..view.len() {
+        c.rx.push(view[i])
+    }
+    if n == 0 && view.len() == 0 {
+        sleep_ms()
+    }
+}
+
+priv fn fill_at_least(mut c: Client, need: u64) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    for _round in 0..IO_ROUNDS {
+        if c.rx.len() >= need {
+            return
+        }
+        read_some(mut c)?
+    }
+    fail Error.IoError("timed out reading a frame")
+}
+
+// Reads one frame; returns (opcode, request id, payload).
+priv fn read_frame(mut c: Client) -> (u8, Vec<u8>, Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    fill_at_least(mut c, 5)?
+    if c.rx[0] != 1u8 {
+        fail Error.ProtocolError("frame version ${c.rx[0]}, want 1")
+    }
+    let length: u64 = load_u32_le(c.rx.view_of(), 1)
+    if length < 17 || length > MAX_FRAME {
+        fail Error.ProtocolError("frame length ${length} outside 17..${MAX_FRAME}")
+    }
+    let total: u64 = length + 5
+    fill_at_least(mut c, total)?
+    let op: u8 = c.rx[5]
+    let id: Vec<u8> = c.rx.slice(6, 22)
+    let payload: Vec<u8> = c.rx.slice(22, total)
+    c.rx = c.rx.slice(total, c.rx.len())
+    (op, id, payload)
+}
+
+priv fn mint_id(mut c: Client) -> Vec<u8> {
+    let id: Vec<u8> = []
+    for _i in 0..8 {
+        id.push(0u8)
+    }
+    append_u64_be(mut id, c.next_id)
+    c.next_id += 1
+    id
+}
+
+priv fn encode_frame(op: u8, id: [u8], payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(1u8)
+    let length: u64 = payload.len() + 17
+    out.push((length & 0xff).to_u8())
+    out.push(((length >> 8) & 0xff).to_u8())
+    out.push(((length >> 16) & 0xff).to_u8())
+    out.push(((length >> 24) & 0xff).to_u8())
+    out.push(op)
+    for i in 0..id.len() {
+        out.push(id[i])
+    }
+    for i in 0..payload.len() {
+        out.push(payload[i])
+    }
+    out
+}
+
+priv fn server_error(payload: [u8]) -> Error {
+    let code: i64 = bson_get_i64(payload, "code") ?? 0
+    let message: str = bson_get_string(payload, "message") ?? ""
+    Error.ServerError("${code_name(code)} (${code}): ${message}")
+}
+
+// Sends one request with a fresh id and returns (opcode, payload), failing on an ERROR frame.
+priv fn call(mut c: Client, op: u8, payload: Vec<u8>) -> (u8, Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let id: Vec<u8> = mint_id(mut c)
+    call_with_id(mut c, op, payload, id.view_of())?
+}
+
+priv fn call_with_id(mut c: Client, op: u8, payload: Vec<u8>, id: [u8]) -> (u8, Vec<u8>) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let frame: Vec<u8> = encode_frame(op, id, payload.view_of())
+    write_all(mut c, frame.view_of())?
+    let (reply_op, reply_id, reply_payload) = read_frame(mut c)?
+    if reply_op == OP_ERROR {
+        fail server_error(reply_payload.view_of())
+    }
+    if !std.bytes.eq(reply_id.view_of(), id) {
+        fail Error.ProtocolError("reply id does not match the request id")
+    }
+    (reply_op, reply_payload)
+}
+
+// ---- dial + TLS ----
+
+pub fn Client.connect(host: str, port: u16, server_name: str, ca_pem: Vec<u8>) -> Client needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ip_text: str = if host == "localhost" { "127.0.0.1" } else { host.clone() }
+    let ip: std.sys.IpAddr = try { std.sys.IpAddr.parse(ip_text)? } catch {
+        _ => fail Error.ProtocolError("host must be an IP literal or \"localhost\" in this prototype")
+    }
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.from_ip(ip, port)
+    let fd: std.os.Fd = try { std.sys.Net.connect(addr, Option.None)? } catch {
+        err => fail Error.IoError(std.text.show(err))
+    }
+    let roots: tls.TrustStore = try { tls.TrustStore.from_pem(ca_pem.view_of())? } catch {
+        err => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error.TlsError("CA PEM rejected: ${std.text.show(err)}")
+        }
+    }
+    let name: tls.ServerName = try { tls.ServerName.parse(server_name)? } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error.TlsError("bad TLS server name")
+        }
+    }
+    let cfg: tls.ClientConfig = tls.ClientConfig {
+        server_name: name,
+        roots,
+        alpn: ["hoarddb/1"],
+    }
+    let seed_raw: Vec<u8> = try { std.sys.Random.bytes(32)? } catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error.IoError("random source failed")
+        }
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    let copied: u64 = std.slice.copy_bytes(mut seed, seed_raw.view_of())
+    let _ = copied
+    let nb: Option<std.sys.IoError> = try { std.sys.Net.set_nonblocking(fd, true)?; .None } catch { err => .Some(err) }
+    if nb is .Some(err) {
+        std.sys.Net.close_quiet(move fd)
+        fail Error.IoError(std.text.show(err))
+    }
+    let initial: tls.io.Handshake = tls.io.Handshake.client_manual(move cfg, move fd, seed, std.sys.Clock.wall())
+    loop (hs: tls.io.Handshake = initial, left: u64 = IO_ROUNDS) {
+        if left == 0 {
+            hs.close()
+            fail Error.TlsError("TLS handshake timed out")
+        }
+        let step: tls.io.Drive = try { hs.advance()? } catch {
+            err => fail Error.TlsError(std.text.show(err))
+        }
+        match move step {
+            tls.io.Drive.Open { stream } => {
+                break Client { transport: TlsTransport { stream }, rx: [], next_id: 1, server_version: "" }
+            }
+            tls.io.Drive.Waiting { hs: next } => {
+                sleep_ms()
+                continue(next, left - 1)
+            }
+        }
+    }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { transport, .. } = move c
+    transport.stream.close()
+}
+
+// ---- login (scram-argon2id) ----
+
+priv fn auth_fail_text(payload: [u8]) -> str {
+    let reason: i64 = bson_get_i64(payload, "reason") ?? 1
+    let message: str = bson_get_string(payload, "message") ?? ""
+    "login refused (reason ${reason}): ${message}"
+}
+
+pub fn Client.login(mut c: Client, user: str, password: str) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Error } {
+    let nonce_raw: Vec<u8> = try { std.sys.Random.bytes(24)? } catch { _ => fail Error.IoError("random source failed") }
+    let client_nonce: str = b64_encode(nonce_raw.view_of())
+    let bare: str = "n=${escape_user(user)},r=${client_nonce}"
+    let first_doc: BsonDoc = BsonDoc.new()
+    first_doc.field_string("mechanism", "scram-argon2id")
+    first_doc.field_string("message", "n,,${bare}")
+    first_doc.field_i64("protocol_version", 1)
+    first_doc.field_string_array("capabilities", [])
+    first_doc.field_string("client", "hoardblood/0")
+    let id: Vec<u8> = mint_id(mut c)
+    let (op1, challenge) = call_with_id(mut c, OP_AUTH, first_doc.finish(), id.view_of())?
+    if op1 == OP_AUTH_FAIL {
+        fail Error.AuthError(auth_fail_text(challenge.view_of()))
+    }
+    if op1 != OP_AUTH_CHALLENGE {
+        fail Error.AuthError("AUTH answered with opcode ${op1}, want AUTH_CHALLENGE")
+    }
+    let server_first: str = bson_get_string(challenge.view_of(), "message") ?? ""
+    let parts: Vec<str> = server_first.split(",")
+    if parts.len() != 5 {
+        fail Error.AuthError("challenge has ${parts.len()} attributes, want 5")
+    }
+    let combined_nonce: str = after_eq(parts[0].clone())
+    if !combined_nonce.starts_with(client_nonce.clone()) {
+        fail Error.AuthError("challenge nonce does not extend the client nonce")
+    }
+    let salt_text: str = after_eq(parts[1].clone())
+    let salt: Vec<u8> = match b64_decode(salt_text) {
+        .Some(bytes) => bytes,
+        .None => fail Error.AuthError("challenge salt is not base64"),
+    }
+    let fail_msg: str = "bad challenge numbers"
+    let iters: u64 = match parse_u64_dec(after_eq(parts[2].clone())) { .Some(v) => v, .None => fail Error.AuthError(fail_msg.clone()) }
+    let mem_kib: u64 = match parse_u64_dec(after_eq(parts[3].clone())) { .Some(v) => v, .None => fail Error.AuthError(fail_msg.clone()) }
+    let par: u64 = match parse_u64_dec(after_eq(parts[4].clone())) { .Some(v) => v, .None => fail Error.AuthError(fail_msg.clone()) }
+    let salted: Vec<u8> = try {
+        std.crypto.argon2id(
+            std.bytes.of_str(password).view_of(),
+            salt.view_of(),
+            mem_kib.to_u32(),
+            iters.to_u32(),
+            par.to_u32(),
+            32,
+        )?
+    } catch {
+        err => fail Error.AuthError("argon2id: ${std.text.show(err)}")
+    }
+    let client_key: [u8; 32] = std.crypto.hmac_sha256(salted.view_of(), std.bytes.of_str("Client Key").view_of())
+    let stored_key: [u8; 32] = std.crypto.sha256(client_key)
+    let server_key: [u8; 32] = std.crypto.hmac_sha256(salted.view_of(), std.bytes.of_str("Server Key").view_of())
+    let auth_message: str = "${bare},${server_first},c=biws,r=${combined_nonce}"
+    let msg_bytes: Vec<u8> = std.bytes.of_str(auth_message)
+    let sig: [u8; 32] = std.crypto.hmac_sha256(stored_key, msg_bytes.view_of())
+    let proof: Vec<u8> = []
+    for i in 0..32 {
+        proof.push(client_key[i] ^ sig[i])
+    }
+    let client_final: str = "c=biws,r=${combined_nonce},p=${b64_encode(proof.view_of())}"
+    let proof_doc: BsonDoc = BsonDoc.new()
+    proof_doc.field_string("message", client_final)
+    let (op2, ok_payload) = call_with_id(mut c, OP_AUTH_PROOF, proof_doc.finish(), id.view_of())?
+    if op2 == OP_AUTH_FAIL {
+        fail Error.AuthError(auth_fail_text(ok_payload.view_of()))
+    }
+    if op2 != OP_AUTH_OK {
+        fail Error.AuthError("AUTH_PROOF answered with opcode ${op2}, want AUTH_OK")
+    }
+    let server_final: str = bson_get_string(ok_payload.view_of(), "server_final") ?? ""
+    if !server_final.starts_with("v=") {
+        fail Error.AuthError("AUTH_OK carries no server_final proof")
+    }
+    let want_sig: Vec<u8> = match b64_decode(server_final[2..server_final.len()]) {
+        .Some(bytes) => bytes,
+        .None => fail Error.AuthError("server_final is not base64"),
+    }
+    let expect_sig: [u8; 32] = std.crypto.hmac_sha256(server_key, msg_bytes.view_of())
+    if want_sig.len() != 32 || !std.bytes.eq(want_sig.view_of(), expect_sig) {
+        fail Error.AuthError("server_final does not verify")
+    }
+    c.server_version = bson_get_string(ok_payload.view_of(), "server_version") ?? ""
+    c.server_version.clone()
+}
+
+pub fn Client.ping(mut c: Client) needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let (op, _payload) = call(mut c, OP_PING, [])?
+    if op != OP_PONG {
+        fail Error.ProtocolError("PING answered with opcode ${op}, want PONG")
+    }
+}
+
+// ---- RING_ADMIN ----
+
+priv fn admin(mut c: Client, doc: Vec<u8>) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let (op, payload) = call(mut c, OP_RING_ADMIN, doc)?
+    if op != OP_RING_REPLY {
+        fail Error.ProtocolError("RING_ADMIN answered with opcode ${op}, want RING_REPLY")
+    }
+    payload
+}
+
+pub fn Client.create_database(mut c: Client, name: str, rf: i32) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let doc: BsonDoc = BsonDoc.new()
+    doc.field_string("cmd", "create_database")
+    doc.field_string("name", name.clone())
+    doc.field_i32("rf", rf)
+    admin(mut c, doc.finish())?
+}
+
+pub fn Client.create_bucket(mut c: Client, database: str, name: str, fields: Vec<FieldSpec>) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let field_docs: Vec<Vec<u8>> = []
+    for i in 0..fields.len() {
+        let fd: BsonDoc = BsonDoc.new()
+        fd.field_string("name", fields[i].name.clone())
+        fd.field_string("type", fields[i].typ.clone())
+        field_docs.push(fd.finish())
+    }
+    let doc: BsonDoc = BsonDoc.new()
+    doc.field_string("cmd", "create_bucket")
+    doc.field_string("database", database.clone())
+    doc.field_string("name", name.clone())
+    doc.field_doc_array("fields", field_docs)
+    admin(mut c, doc.finish())?
+}
+
+pub fn Client.describe_bucket(mut c: Client, database: str, name: str) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let doc: BsonDoc = BsonDoc.new()
+    doc.field_string("cmd", "describe_bucket")
+    doc.field_string("database", database.clone())
+    doc.field_string("bucket", name.clone())
+    admin(mut c, doc.finish())?
+}
+
+pub fn bucket_head(describe_reply: [u8]) -> BucketHead fails { Error } {
+    let hex_id: str = match bson_get_string(describe_reply, "bucket_id") {
+        .Some(s) => s,
+        .None => fail Error.ProtocolError("describe_bucket reply has no bucket_id"),
+    }
+    let raw: Vec<u8> = try { std.text.from_hex(hex_id)? } catch { _ => fail Error.ProtocolError("bucket_id is not hex") }
+    let id: u64 = 0
+    for i in 0..raw.len() {
+        id = (id << 8) + raw[i].to_u64()
+    }
+    BucketHead {
+        bucket_id: id,
+        decl_version: bson_get_i64(describe_reply, "decl_version") ?? 0,
+        schema_version_seen: bson_get_i64(describe_reply, "schema_version_seen") ?? 0,
+    }
+}
+
+// Field id of `field_name` in a describe_bucket reply, by scanning its fields array.
+pub fn bucket_field_id(describe_reply: [u8], field_name: str) -> Option<i64> {
+    let arr: Vec<u8> = bson_get_doc(describe_reply, "fields") ?? return .None
+    let items: Vec<Vec<u8>> = bson_array_docs(arr.view_of())
+    for i in 0..items.len() {
+        if bson_get_string(items[i].view_of(), "name") == .Some(field_name.clone()) {
+            return bson_get_i64(items[i].view_of(), "id")
+        }
+    }
+    .None
+}
+
+// ---- RING_KEYED ----
+
+priv fn encode_id(id: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push(0x50u8)
+    let raw: Vec<u8> = std.bytes.of_str(id)
+    for i in 0..raw.len() {
+        if raw[i] == 0u8 {
+            out.push(0u8)
+            out.push(0xffu8)
+        } else {
+            out.push(raw[i])
+        }
+    }
+    out.push(0u8)
+    out.push(0u8)
+    out
+}
+
+priv fn keyed_header(head: BucketHead) -> Vec<u8> {
+    let out: Vec<u8> = []
+    append_u64_be(mut out, head.bucket_id)
+    append_u64_be(mut out, head.decl_version.to_u64())
+    append_u64_be(mut out, head.schema_version_seen.to_u64())
+    for _i in 0..16 {
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn keyed_prologue() -> Vec<u8> {
+    let out: Vec<u8> = []
+    append_u64_be(mut out, 0)
+    append_u64_be(mut out, 0)
+    append_u32_be(mut out, 0)
+    out
+}
+
+priv fn keyed(mut c: Client, payload: Vec<u8>) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let (op, reply) = call(mut c, OP_RING_KEYED, payload)?
+    if op != OP_RING_REPLY {
+        fail Error.ProtocolError("RING_KEYED answered with opcode ${op}, want RING_REPLY")
+    }
+    reply
+}
+
+pub struct ScalarField {
+    pub field_id: u16,
+    pub value: Vec<u8>,
+}
+
+pub fn Client.insert(mut c: Client, head: BucketHead, id: str, fields: Vec<ScalarField>) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    write_keyed(mut c, CLASS_INSERT, head, id, fields)?
+}
+
+pub fn Client.upsert(mut c: Client, head: BucketHead, id: str, fields: Vec<ScalarField>) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    write_keyed(mut c, CLASS_UPSERT, head, id, fields)?
+}
+
+priv fn write_keyed(mut c: Client, class: u8, head: BucketHead, id: str, fields: Vec<ScalarField>) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let payload: Vec<u8> = keyed_prologue()
+    payload.push(class)
+    let hdr: Vec<u8> = keyed_header(head)
+    for i in 0..hdr.len() {
+        payload.push(hdr[i])
+    }
+    let enc: Vec<u8> = encode_id(id.clone())
+    for i in 0..enc.len() {
+        payload.push(enc[i])
+    }
+    let id_value: Vec<u8> = bson_value_string(id.clone())
+    append_u32_be(mut payload, id_value.len().to_u32())
+    for i in 0..id_value.len() {
+        payload.push(id_value[i])
+    }
+    append_u16_be(mut payload, fields.len().to_u16())
+    for i in 0..fields.len() {
+        append_u16_be(mut payload, fields[i].field_id)
+        append_u32_be(mut payload, fields[i].value.len().to_u32())
+        for j in 0..fields[i].value.len() {
+            payload.push(fields[i].value[j])
+        }
+    }
+    keyed(mut c, payload)?
+}
+
+pub fn Client.get(mut c: Client, head: BucketHead, id: str) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { Error } {
+    let payload: Vec<u8> = keyed_prologue()
+    payload.push(CLASS_GET)
+    let hdr: Vec<u8> = keyed_header(head)
+    for i in 0..hdr.len() {
+        payload.push(hdr[i])
+    }
+    let enc: Vec<u8> = encode_id(id.clone())
+    for i in 0..enc.len() {
+        payload.push(enc[i])
+    }
+    keyed(mut c, payload)?
+}
+
+// Frame bytes pinned by the shared driver vectors (v1.json, group "frame").
+test "vector frame: empty payload" {
+    let id: Vec<u8> = std.text.from_hex("766563746f722d69642d763100000001") ?? []
+    let frame: Vec<u8> = encode_frame(0xa0, id.view_of(), [])
+    let want: Vec<u8> = std.text.from_hex("0111000000a0766563746f722d69642d763100000001") ?? []
+    assert std.bytes.eq(frame.view_of(), want.view_of())
+}
+
+test "vector frame: bson payload" {
+    let doc: BsonDoc = BsonDoc.new()
+    doc.field_string("database", "v000")
+    doc.field_string("bucket", "users")
+    doc.field_string("key", "ada")
+    let id: Vec<u8> = std.text.from_hex("766563746f722d69642d763100000002") ?? []
+    let frame: Vec<u8> = encode_frame(0x11, id.view_of(), doc.finish().view_of())
+    let want: Vec<u8> = std.text.from_hex("014800000011766563746f722d69642d7631000000023700000002646174616261736500050000007630303000026275636b65740006000000757365727300026b657900040000006164610000") ?? []
+    assert std.bytes.eq(frame.view_of(), want.view_of())
+}
+
+test "encode_id escapes zero bytes" {
+    let enc: Vec<u8> = encode_id("ada")
+    assert enc.len() == 6 && enc[0] == 0x50u8 && enc[4] == 0u8 && enc[5] == 0u8
+}
