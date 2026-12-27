@@ -1,5 +1,9 @@
 # hoarddb-blood
 
+![status](https://img.shields.io/badge/status-prototype-orange)
+![blood](https://img.shields.io/badge/blood-0.0.25-blue)
+![license](https://img.shields.io/badge/license-Apache--2.0-green)
+
 A hoardDB driver in Blood: dial -> login -> create -> insert -> read.
 
 > **Warning:** Blood's cryptography and TLS are early pre-alpha and unaudited
