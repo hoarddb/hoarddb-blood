@@ -2,5 +2,5 @@ Package {
     name: "hoardblood"
     version: "0.1.0"
     entry: "hoardblood.main"
-    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }, Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }]
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }, Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }, Dep { name: "bson", source: .Git { url: "https://github.com/hoarddb/blood-bson.git", tag: "v0.1.0" } }]
 }

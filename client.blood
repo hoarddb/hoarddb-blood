@@ -293,8 +293,8 @@ priv fn encode_frame(op: u8, id: [u8], payload: [u8]) -> Vec<u8> {
 }
 
 priv fn server_error(payload: [u8]) -> Error {
-    let code: i64 = bson_get_i64(payload, "code") ?? 0
-    let message: str = bson_get_string(payload, "message") ?? ""
+    let code: i64 = bson.get_i64(payload, "code") ?? 0
+    let message: str = bson.get_string(payload, "message") ?? ""
     Error.ServerError("${code_name(code)} (${code}): ${message}")
 }
 
@@ -388,8 +388,8 @@ pub fn Client.close(move c: Client) needs { std.sys.Net } {
 // ---- login (scram-argon2id) ----
 
 priv fn auth_fail_text(payload: [u8]) -> str {
-    let reason: i64 = bson_get_i64(payload, "reason") ?? 1
-    let message: str = bson_get_string(payload, "message") ?? ""
+    let reason: i64 = bson.get_i64(payload, "reason") ?? 1
+    let message: str = bson.get_string(payload, "message") ?? ""
     "login refused (reason ${reason}): ${message}"
 }
 
@@ -397,7 +397,7 @@ pub fn Client.login(mut c: Client, user: str, password: str) -> str needs { std.
     let nonce_raw: Vec<u8> = try { std.sys.Random.bytes(24)? } catch { _ => fail Error.IoError("random source failed") }
     let client_nonce: str = b64_encode(nonce_raw.view_of())
     let bare: str = "n=${escape_user(user)},r=${client_nonce}"
-    let first_doc: BsonDoc = BsonDoc.new()
+    let first_doc: bson.Doc = bson.Doc.new()
     first_doc.field_string("mechanism", "scram-argon2id")
     first_doc.field_string("message", "n,,${bare}")
     first_doc.field_i64("protocol_version", 1)
@@ -411,7 +411,7 @@ pub fn Client.login(mut c: Client, user: str, password: str) -> str needs { std.
     if op1 != OP_AUTH_CHALLENGE {
         fail Error.AuthError("AUTH answered with opcode ${op1}, want AUTH_CHALLENGE")
     }
-    let server_first: str = bson_get_string(challenge.view_of(), "message") ?? ""
+    let server_first: str = bson.get_string(challenge.view_of(), "message") ?? ""
     let parts: Vec<str> = server_first.split(",")
     if parts.len() != 5 {
         fail Error.AuthError("challenge has ${parts.len()} attributes, want 5")
@@ -452,7 +452,7 @@ pub fn Client.login(mut c: Client, user: str, password: str) -> str needs { std.
         proof.push(client_key[i] ^ sig[i])
     }
     let client_final: str = "c=biws,r=${combined_nonce},p=${b64_encode(proof.view_of())}"
-    let proof_doc: BsonDoc = BsonDoc.new()
+    let proof_doc: bson.Doc = bson.Doc.new()
     proof_doc.field_string("message", client_final)
     let (op2, ok_payload) = call_with_id(mut c, OP_AUTH_PROOF, proof_doc.finish(), id.view_of())?
     if op2 == OP_AUTH_FAIL {
@@ -461,7 +461,7 @@ pub fn Client.login(mut c: Client, user: str, password: str) -> str needs { std.
     if op2 != OP_AUTH_OK {
         fail Error.AuthError("AUTH_PROOF answered with opcode ${op2}, want AUTH_OK")
     }
-    let server_final: str = bson_get_string(ok_payload.view_of(), "server_final") ?? ""
+    let server_final: str = bson.get_string(ok_payload.view_of(), "server_final") ?? ""
     if !server_final.starts_with("v=") {
         fail Error.AuthError("AUTH_OK carries no server_final proof")
     }
@@ -473,7 +473,7 @@ pub fn Client.login(mut c: Client, user: str, password: str) -> str needs { std.
     if want_sig.len() != 32 || !std.bytes.eq(want_sig.view_of(), expect_sig) {
         fail Error.AuthError("server_final does not verify")
     }
-    c.server_version = bson_get_string(ok_payload.view_of(), "server_version") ?? ""
+    c.server_version = bson.get_string(ok_payload.view_of(), "server_version") ?? ""
     c.server_version.clone()
 }
 
@@ -495,7 +495,7 @@ priv fn admin(mut c: Client, doc: Vec<u8>) -> Vec<u8> needs { std.sys.Net, std.s
 }
 
 pub fn Client.create_database(mut c: Client, name: str, rf: i32) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { Error } {
-    let doc: BsonDoc = BsonDoc.new()
+    let doc: bson.Doc = bson.Doc.new()
     doc.field_string("cmd", "create_database")
     doc.field_string("name", name.clone())
     doc.field_i32("rf", rf)
@@ -505,12 +505,12 @@ pub fn Client.create_database(mut c: Client, name: str, rf: i32) -> Vec<u8> need
 pub fn Client.create_bucket(mut c: Client, database: str, name: str, fields: Vec<FieldSpec>) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { Error } {
     let field_docs: Vec<Vec<u8>> = []
     for i in 0..fields.len() {
-        let fd: BsonDoc = BsonDoc.new()
+        let fd: bson.Doc = bson.Doc.new()
         fd.field_string("name", fields[i].name.clone())
         fd.field_string("type", fields[i].typ.clone())
         field_docs.push(fd.finish())
     }
-    let doc: BsonDoc = BsonDoc.new()
+    let doc: bson.Doc = bson.Doc.new()
     doc.field_string("cmd", "create_bucket")
     doc.field_string("database", database.clone())
     doc.field_string("name", name.clone())
@@ -519,7 +519,7 @@ pub fn Client.create_bucket(mut c: Client, database: str, name: str, fields: Vec
 }
 
 pub fn Client.describe_bucket(mut c: Client, database: str, name: str) -> Vec<u8> needs { std.sys.Net, std.sys.Clock } fails { Error } {
-    let doc: BsonDoc = BsonDoc.new()
+    let doc: bson.Doc = bson.Doc.new()
     doc.field_string("cmd", "describe_bucket")
     doc.field_string("database", database.clone())
     doc.field_string("bucket", name.clone())
@@ -527,7 +527,7 @@ pub fn Client.describe_bucket(mut c: Client, database: str, name: str) -> Vec<u8
 }
 
 pub fn bucket_head(describe_reply: [u8]) -> BucketHead fails { Error } {
-    let hex_id: str = match bson_get_string(describe_reply, "bucket_id") {
+    let hex_id: str = match bson.get_string(describe_reply, "bucket_id") {
         .Some(s) => s,
         .None => fail Error.ProtocolError("describe_bucket reply has no bucket_id"),
     }
@@ -538,18 +538,18 @@ pub fn bucket_head(describe_reply: [u8]) -> BucketHead fails { Error } {
     }
     BucketHead {
         bucket_id: id,
-        decl_version: bson_get_i64(describe_reply, "decl_version") ?? 0,
-        schema_version_seen: bson_get_i64(describe_reply, "schema_version_seen") ?? 0,
+        decl_version: bson.get_i64(describe_reply, "decl_version") ?? 0,
+        schema_version_seen: bson.get_i64(describe_reply, "schema_version_seen") ?? 0,
     }
 }
 
 // Field id of `field_name` in a describe_bucket reply, by scanning its fields array.
 pub fn bucket_field_id(describe_reply: [u8], field_name: str) -> Option<i64> {
-    let arr: Vec<u8> = bson_get_doc(describe_reply, "fields") ?? return .None
-    let items: Vec<Vec<u8>> = bson_array_docs(arr.view_of())
+    let arr: Vec<u8> = bson.get_doc(describe_reply, "fields") ?? return .None
+    let items: Vec<Vec<u8>> = bson.array_docs(arr.view_of())
     for i in 0..items.len() {
-        if bson_get_string(items[i].view_of(), "name") == .Some(field_name.clone()) {
-            return bson_get_i64(items[i].view_of(), "id")
+        if bson.get_string(items[i].view_of(), "name") == .Some(field_name.clone()) {
+            return bson.get_i64(items[i].view_of(), "id")
         }
     }
     .None
@@ -625,7 +625,7 @@ priv fn write_keyed(mut c: Client, class: u8, head: BucketHead, id: str, fields:
     for i in 0..enc.len() {
         payload.push(enc[i])
     }
-    let id_value: Vec<u8> = bson_value_string(id.clone())
+    let id_value: Vec<u8> = bson.value_string(id.clone())
     append_u32_be(mut payload, id_value.len().to_u32())
     for i in 0..id_value.len() {
         payload.push(id_value[i])
@@ -664,7 +664,7 @@ test "vector frame: empty payload" {
 }
 
 test "vector frame: bson payload" {
-    let doc: BsonDoc = BsonDoc.new()
+    let doc: bson.Doc = bson.Doc.new()
     doc.field_string("database", "v000")
     doc.field_string("bucket", "users")
     doc.field_string("key", "ada")

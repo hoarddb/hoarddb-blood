@@ -2,7 +2,7 @@ hoarddb-blood - hoardDB driver in Blood (early beta prototype, -CURRENT line)
 WARNING: Blood TLS/crypto (`pkg/tls`, `std.crypto`) are early pre-alpha and unaudited upstream. Do not use in production.
 Licence: Apache-2.0 (LICENSE). No hoardDB server (BSL) code imported; package.lock deps: Blood `tls`, `tls.io` only.
 Manifest: package.blood (name hoardblood, entry hoardblood.main). Lock: package.lock pins Blood refs/tags/v0.0.25.
-Files: main.blood (smoke program) | client.blood (TLS dial, frame codec, scram-argon2id login, RING_ADMIN, RING_KEYED insert/upsert/get) | bson.blood (minimal BSON) | scripts/smoke.sh
+Files: main.blood (smoke program) | client.blood (TLS dial, frame codec, scram-argon2id login, RING_ADMIN, RING_KEYED insert/upsert/get) | BSON from github:hoarddb/blood-bson@v0.1.0 (dep in package.blood) | scripts/smoke.sh
 
 INSTALL (pinned):
   curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh

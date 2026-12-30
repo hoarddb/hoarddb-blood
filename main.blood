@@ -52,16 +52,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net,
     try { client.ping()? } catch { e => return fail_line(std.text.show(e)) }
     say("pong\n")
     let create_db: Vec<u8> = try { client.create_database(database.clone(), 1)? } catch { e => return fail_line(std.text.show(e)) }
-    say("create_database: ${bson_doc_text(create_db.view_of())}\n")
+    say("create_database: ${bson.doc_text(create_db.view_of())}\n")
     let fields: Vec<FieldSpec> = [
         FieldSpec { name: "Name", typ: "string" },
         FieldSpec { name: "Age", typ: "int" },
         FieldSpec { name: "Tags", typ: "hashStore" },
     ]
     let create_bucket: Vec<u8> = try { client.create_bucket(database.clone(), bucket.clone(), fields)? } catch { e => return fail_line(std.text.show(e)) }
-    say("create_bucket: ${bson_doc_text(create_bucket.view_of())}\n")
+    say("create_bucket: ${bson.doc_text(create_bucket.view_of())}\n")
     let described: Vec<u8> = try { client.describe_bucket(database.clone(), bucket.clone())? } catch { e => return fail_line(std.text.show(e)) }
-    say("describe_bucket: ${bson_doc_text(described.view_of())}\n")
+    say("describe_bucket: ${bson.doc_text(described.view_of())}\n")
     let head: BucketHead = try { bucket_head(described.view_of())? } catch { e => return fail_line(std.text.show(e)) }
     let name_id: u16 = (bucket_field_id(described.view_of(), "Name") ?? 0).to_u16()
     let age_id: u16 = (bucket_field_id(described.view_of(), "Age") ?? 0).to_u64().to_u16()
@@ -69,22 +69,22 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net,
         return fail_line("describe_bucket has no Name/Age field id")
     }
     let insert_fields: Vec<ScalarField> = [
-        ScalarField { field_id: name_id, value: bson_value_string("Ada") },
-        ScalarField { field_id: age_id, value: bson_value_i64(36) },
+        ScalarField { field_id: name_id, value: bson.value_string("Ada") },
+        ScalarField { field_id: age_id, value: bson.value_i64(36) },
     ]
     let inserted: Vec<u8> = try { client.insert(head, "ada", insert_fields)? } catch { e => return fail_line(std.text.show(e)) }
-    say("insert: ${bson_doc_text(inserted.view_of())}\n")
+    say("insert: ${bson.doc_text(inserted.view_of())}\n")
     let got: Vec<u8> = try { client.get(head, "ada")? } catch { e => return fail_line(std.text.show(e)) }
-    let found: bool = bson_get_bool(got.view_of(), "found") ?? false
+    let found: bool = bson.get_bool(got.view_of(), "found") ?? false
     say("found: ${found}\n")
     if !found {
         return fail_line("document ada not found")
     }
-    let elements: Vec<Vec<u8>> = bson_get_binary_array(got.view_of(), "elements")
+    let elements: Vec<Vec<u8>> = bson.binary_array(got.view_of(), "elements")
     if elements.is_empty() {
         return fail_line("get reply has no elements")
     }
-    let text: str = bson_doc_text(elements[0].view_of())
+    let text: str = bson.doc_text(elements[0].view_of())
     say("document: ${text}\n")
     if text.contains("Ada") && text.contains("36") {
         say("SMOKE OK\n")

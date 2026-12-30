@@ -31,8 +31,9 @@ Works:
 - `RING_ADMIN`: `create_database`, `create_bucket`, `describe_bucket`.
 - `RING_KEYED`: `insert` (0x01), `upsert` (0x03), `get` (0x81) on scalar
   fields; string document ids.
-- Minimal BSON codec (`bson.blood`): string, int32, int64, double, bool,
-  binary, embedded document, document/string arrays; decode-by-name with
+- BSON via the published [`blood-bson`](https://github.com/hoarddb/blood-bson)
+  package (`github:hoarddb/blood-bson@v0.1.0`): all scalar types plus
+  ObjectId, datetime, timestamp and Decimal128 (raw); decode-by-name with
   unknown fields skipped.
 
 Doesn't work / limits:
@@ -197,10 +198,11 @@ Exact strings to search for:
 - Argon2id, SHA-256, HMAC-SHA256, base64 decode: present in `std.crypto` /
   `std.enc`. No gap. (One friction: `base64_encode_into` writes into a
   `slice_mut` view; `client.blood` carries a small own encoder instead.)
-- BSON: nothing in `std` or `pkg` (CBOR and MessagePack exist). A minimal
-  codec for the types on this path is `bson.blood` here (~250 lines with
-  tests). A fuller codec (all BSON types, canonical validation) is the
-  largest missing piece for a real driver: roughly a week.
+- BSON: nothing in `std` or `pkg` (CBOR and MessagePack exist), so this
+  driver depends on [`blood-bson`](https://github.com/hoarddb/blood-bson)
+  v0.1.0 instead of carrying its own copy. Left there: building regex,
+  JavaScript and code-with-scope values, and Decimal128 as a decimal number
+  (it is raw 16 bytes here).
 - DNS: `std.sys.Dns` exists; this prototype does not use it. Wiring hostname
   resolution + the TLS name from the same host string: hours.
 

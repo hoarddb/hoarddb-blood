@@ -1,6 +1,14 @@
 Lock {
   deps: [
     LockedDep {
+      name: "bson"
+      url: "https://github.com/hoarddb/blood-bson.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "e24b7cd28d88d17507bdf7798ab261bcc526aadd"
+      hash: "blake3:af68ec6061bd3d9f66cf406ec64abe005149c9fb029eb459a44bb6dd125e41d7"
+    }
+    LockedDep {
       name: "tls"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

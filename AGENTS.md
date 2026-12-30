@@ -9,8 +9,9 @@ change or remove directly, no compatibility promises, no tags or releases.
   codec, `scram-argon2id` login, `RING_ADMIN`
   (create_database/create_bucket/describe_bucket), `RING_KEYED`
   insert/upsert/get.
-- `bson.blood` — minimal BSON subset (string, int32, int64, double, bool,
-  binary, document, arrays). Blood ships CBOR/MessagePack, not BSON.
+- BSON — from the published `hoarddb/blood-bson` package (dep in
+  `package.blood`: `bson.Doc`, `bson.get_string`, `bson.value_string`, …).
+  Blood ships CBOR/MessagePack, not BSON. Do not vendor a copy back in.
 - `main.blood` — smoke program: dial -> login -> ping -> create -> insert ->
   get. Arguments: host, port, user, TLS server name, CA PEM path, database,
   bucket. Password only from `HOARDBLOOD_PASSWORD`.
