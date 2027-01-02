@@ -11,7 +11,7 @@ INSTALL (pinned):
 PREREQ: Clang 16+ and lld for native builds (`sudo apt install clang lld` on Linux); `blood test --engine vm` works without Clang.
 BUILD/TEST:
   blood check
-  blood test         # 4 tests: BSON round-trip, string-id encoding, 2 frame vectors byte-exact vs v1.json group "frame"
+  blood test         # 6 tests: BSON round-trip, string-id encoding, 2 request-id (no restart on reconnect, layout), 2 frame vectors byte-exact vs v1.json group "frame"
   blood build -o hoardblood .
 SMOKE (needs a hoardDB server binary, ring mode; script makes fresh data dir + generated CA/localhost-SAN cert, starts server on <host>:7433 loopback, builds, runs, kills server):
   HOARDDB_SERVER_BIN=/path/to/hoarddb-server bash scripts/smoke.sh
@@ -41,7 +41,7 @@ VECTORS: clients/testdata/driver-vectors/v1.json (frame group pinned byte-exact 
 
 KNOWN LIMITS:
   - No TLS skip-verify in Blood pkg/tls and SAN match is mandatory => stock hoardDB server cert (CN only, no SAN) fails with NameMismatch. Smoke script serves a generated localhost-SAN cert pinned to a generated CA.
-  - One request in flight; no pool/pipelining/routing/retry; request ids are a counter; IO polls on 1ms sleeps; no DNS (IP literal only).
+  - One request in flight; no pool/pipelining/routing/retry; request ids are a counter from a random 64-bit start per connection; IO polls on 1ms sleeps; no DNS (IP literal only).
   - No update/delete/store verbs/list/count/batch/topology; BSON subset only (no datetime/ObjectId/decimal).
 TROUBLESHOOTING KEYS: "HOARDBLOOD_PASSWORD is not set" | "cannot read CA PEM at" | "host must be an IP literal" | "NameMismatch" (see above) | "login refused (reason 1)" wrong credentials | "already exists" reused database name | "could not start clang" install clang+lld or use --engine vm | "timed out reading a frame" server not on <host>:7433.
 HARD RULES: Apache-2.0 only, never BSL headers/imports of hoardDB server packages; TLS-unaudited warning stays; -CURRENT line: no compat promises, no tags/releases from this repo work; keep secrets out (password only via env/args, never logged).

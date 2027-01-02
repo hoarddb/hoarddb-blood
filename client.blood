@@ -18,10 +18,15 @@ priv struct TlsTransport {
     priv stream: tls.io.Stream,
 }
 
+// The request ids of one connection.
+priv struct RequestIds {
+    priv next: u64,
+}
+
 pub linear struct Client {
     priv transport: TlsTransport,
     priv rx: Vec<u8>,
-    priv next_id: u64,
+    priv ids: RequestIds,
     priv server_version: str,
 }
 
@@ -264,14 +269,33 @@ priv fn read_frame(mut c: Client) -> (u8, Vec<u8>, Vec<u8>) needs { std.sys.Net,
     (op, id, payload)
 }
 
-priv fn mint_id(mut c: Client) -> Vec<u8> {
+// Starts the ids of a new connection at a random 64-bit value. The server answers a repeated
+// request id as a dedupe repeat, so a counter that restarted at 1 could lose the first writes
+// after a reconnect.
+//
+// Two connections that send n and m requests share an id only if their starts are less than
+// max(n, m) apart: a chance of about (n + m) / 2^64. That is enough for this prototype, but it is
+// not a guarantee.
+priv fn RequestIds.start() -> RequestIds needs { std.sys.Random } fails { Error } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(8)? } catch { _ => fail Error.IoError("random source failed") }
+    RequestIds { next: load_u64_be(raw.view_of(), 0) }
+}
+
+// 8 zero bytes, then the counter as 8 big-endian bytes. A random start can be near the top of
+// the range, so the counter wraps instead of trapping.
+@overflow(wrap)
+priv fn RequestIds.mint(mut ids: RequestIds) -> Vec<u8> {
     let id: Vec<u8> = []
     for _i in 0..8 {
         id.push(0u8)
     }
-    append_u64_be(mut id, c.next_id)
-    c.next_id += 1
+    append_u64_be(mut id, ids.next)
+    ids.next += 1
     id
+}
+
+priv fn mint_id(mut c: Client) -> Vec<u8> {
+    c.ids.mint()
 }
 
 priv fn encode_frame(op: u8, id: [u8], payload: [u8]) -> Vec<u8> {
@@ -325,6 +349,7 @@ pub fn Client.connect(host: str, port: u16, server_name: str, ca_pem: Vec<u8>) -
         _ => fail Error.ProtocolError("host must be an IP literal or \"localhost\" in this prototype")
     }
     let addr: std.sys.SocketAddr = std.sys.SocketAddr.from_ip(ip, port)
+    let ids: RequestIds = RequestIds.start()?
     let fd: std.os.Fd = try { std.sys.Net.connect(addr, Option.None)? } catch {
         err => fail Error.IoError(std.text.show(err))
     }
@@ -370,7 +395,7 @@ pub fn Client.connect(host: str, port: u16, server_name: str, ca_pem: Vec<u8>) -
         }
         match move step {
             tls.io.Drive.Open { stream } => {
-                break Client { transport: TlsTransport { stream }, rx: [], next_id: 1, server_version: "" }
+                break Client { transport: TlsTransport { stream }, rx: [], ids, server_version: "" }
             }
             tls.io.Drive.Waiting { hs: next } => {
                 sleep_ms()
@@ -677,4 +702,40 @@ test "vector frame: bson payload" {
 test "encode_id escapes zero bytes" {
     let enc: Vec<u8> = encode_id("ada")
     assert enc.len() == 6 && enc[0] == 0x50u8 && enc[4] == 0u8 && enc[5] == 0u8
+}
+
+// Random bytes for two different connections. Fixed streams, so the tests also run on the VM engine.
+priv layer FirstConnection: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(1, n)
+    }
+}
+
+priv layer SecondConnection: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        std.rand.stream_bytes(2, n)
+    }
+}
+
+// RequestIds.start() is what Client.connect calls; a Client itself needs a live TLS stream.
+test "request ids do not restart on reconnect" {
+    let before: RequestIds = provide { FirstConnection } { RequestIds.start()? }
+    let after: RequestIds = provide { SecondConnection } { RequestIds.start()? }
+    let used: Vec<Vec<u8>> = []
+    for _i in 0..16 {
+        used.push(before.mint())
+    }
+    for _i in 0..16 {
+        let id: Vec<u8> = after.mint()
+        for j in 0..used.len() {
+            assert !std.bytes.eq(id.view_of(), used[j].view_of())
+        }
+    }
+}
+
+test "request id is 8 zero bytes then a big-endian counter that wraps" {
+    let ids: RequestIds = RequestIds { next: 0xfffffffffffffffe }
+    assert std.text.to_hex(ids.mint()) == "0000000000000000fffffffffffffffe"
+    assert std.text.to_hex(ids.mint()) == "0000000000000000ffffffffffffffff"
+    assert std.text.to_hex(ids.mint()) == "00000000000000000000000000000000"
 }

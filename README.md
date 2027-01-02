@@ -49,7 +49,9 @@ Doesn't work / limits:
   a slot owner (prologue epoch/state_seq 0 = "route it for me" on a single
   node), no retry/resend logic.
 - IO waits by polling with 1 ms sleeps (`IO_ROUNDS` cap), not `std.sys.Poll`.
-- Request ids are a per-connection counter, not random UUIDs.
+- Request ids are a per-connection counter from a random 64-bit start, not
+  random UUIDs. Ids from two connections are very unlikely to overlap, but
+  nothing guarantees it.
 - Keyed forms beyond insert/upsert/get (update, delete, store verbs, reads
   with options, batch, list/count at the keyed level) are not implemented.
 - BSON: no datetime, ObjectId, decimal, or regexp; array-of-document decode
@@ -80,9 +82,9 @@ blood test
 blood build -o hoardblood .
 ```
 
-`blood test` runs 4 tests: BSON round-trip, string-id encoding, and 2 frame
-vectors byte-for-byte from `v1.json` group `frame` ("an empty payload",
-"a BSON payload"). The full vector suite is not run by this repo; the live
+`blood test` runs 6 tests: BSON round-trip, string-id encoding, 2 request-id
+tests (no restart on reconnect, id layout), and 2 frame vectors byte-for-byte
+from `v1.json` group `frame` ("an empty payload", "a BSON payload"). The full vector suite is not run by this repo; the live
 login exchange is exercised by the smoke test (auth vectors vary per run by
 design: server nonce, salt, work factors).
 
